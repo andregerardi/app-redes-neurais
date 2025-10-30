@@ -1,75 +1,126 @@
 import streamlit as st
-from PIL import Image, ImageOps, ImageFilter, ImageEnhance
-from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torchvision import datasets, transforms
+from torch.utils.data import DataLoader
+from PIL import Image
+import numpy as np
 
-# --- Configuração da página ---
-st.set_page_config(page_title="Reconhecimento de Caracteres com Redes Neurais", layout="centered")
-st.title("📷 Reconhecimento de Texto com Redes Neurais")
+# --- Configurações ---
+st.set_page_config(page_title="Reconhecimento de Números Manuscritos", layout="centered")
+st.title("✍️ Reconhecimento de Números Manuscritos (0-9) - CNN")
 
-st.markdown(
-    """
-    Este aplicativo utiliza TrOCR. Para manuscrito, use o modelo handwriten e aplique pré-processamento.
-    """
-)
-
-# --- Device ---
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# --- Carregar modelo e processador ---
+# --- Transformações de imagem ---
+transform = transforms.Compose([
+    transforms.Grayscale(num_output_channels=1),
+    transforms.Resize((28, 28)),
+    transforms.ToTensor(),
+    transforms.Normalize((0.5,), (0.5,))
+])
+
+# --- Modelo CNN ---
+class CNNModel(nn.Module):
+    def __init__(self):
+        super(CNNModel, self).__init__()
+        self.conv1 = nn.Conv2d(1, 32, 3, 1)
+        self.conv2 = nn.Conv2d(32, 64, 3, 1)
+        self.dropout1 = nn.Dropout2d(0.25)
+        self.dropout2 = nn.Dropout2d(0.5)
+        self.fc1 = nn.Linear(9216, 128)
+        self.fc2 = nn.Linear(128, 10)
+
+    def forward(self, x):
+        x = F.relu(self.conv1(x))
+        x = F.relu(self.conv2(x))
+        x = F.max_pool2d(x, 2)
+        x = self.dropout1(x)
+        x = torch.flatten(x, 1)
+        x = F.relu(self.fc1(x))
+        x = self.dropout2(x)
+        x = self.fc2(x)
+        return x
+
+# --- Funções ---
 @st.cache_resource
 def load_model():
-    model_name = "microsoft/trocr-base-printed"  # modelo para manuscritos
-    processor = TrOCRProcessor.from_pretrained(model_name)
-    model = VisionEncoderDecoderModel.from_pretrained(model_name)
-    model.to(device)
+    model = CNNModel().to(device)
+    try:
+        model.load_state_dict(torch.load("mnist_cnn_model.pth", map_location=device))
+        st.success("Modelo CNN carregado com sucesso!")
+    except:
+        st.warning("Modelo pré-treinado não encontrado. Será necessário treinar.")
     model.eval()
-    return processor, model
+    return model
 
-processor, model = load_model()
+def predict_number(model, image: Image.Image):
+    img = transform(image).unsqueeze(0).to(device)
+    with torch.no_grad():
+        output = model(img)
+        probs = F.softmax(output, dim=1)
+        pred = torch.argmax(probs, dim=1).item()
+    return pred, probs.cpu().numpy()
 
-# --- Função de pré-processamento da imagem ---
-def enhance_image(pil_img: Image.Image) -> Image.Image:
-    # converte para RGB (garante 3 canais), depois aplica ajustes simples
-    img = pil_img.convert("RGB")
-    img = ImageOps.grayscale(img)               # opcional: trabalhar em tons de cinza
-    img = ImageEnhance.Contrast(img).enhance(1.8)
-    img = img.filter(ImageFilter.SHARPEN)
-    # opcional: binarizar para reduzir ruído (ajuste o threshold conforme necessário)
-    img = img.point(lambda p: 255 if p > 130 else 0)
-    return img.convert("RGB")
+# --- Treinamento CNN ---
+def train_model(model, epochs=5, lr=0.001):
+    train_loader = DataLoader(
+        datasets.MNIST('.', train=True, download=True, transform=transform),
+        batch_size=64, shuffle=True
+    )
+    test_loader = DataLoader(
+        datasets.MNIST('.', train=False, download=True, transform=transform),
+        batch_size=1000
+    )
 
-# --- Upload ou captura de imagem ---
-uploaded_file = st.file_uploader("Envie uma imagem ou tire uma foto", type=["jpg", "jpeg", "png"])
+    optimizer = optim.Adam(model.parameters(), lr=lr)
+    criterion = nn.CrossEntropyLoss()
 
-if uploaded_file is not None:
-    image = Image.open(uploaded_file)
-    st.image(image, caption="Original", use_column_width=True)
+    for epoch in range(epochs):
+        model.train()
+        total_loss = 0
+        for imgs, labels in train_loader:
+            imgs, labels = imgs.to(device), labels.to(device)
+            optimizer.zero_grad()
+            outputs = model(imgs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+        st.info(f"Epoch {epoch+1}/{epochs} - Loss: {total_loss/len(train_loader):.4f}")
 
-    img_proc = enhance_image(image)
-    st.image(img_proc, caption="Pré-processada", use_column_width=True)
+    # Avaliação
+    model.eval()
+    correct = 0
+    total = 0
+    with torch.no_grad():
+        for imgs, labels in test_loader:
+            imgs, labels = imgs.to(device), labels.to(device)
+            outputs = model(imgs)
+            preds = torch.argmax(outputs, dim=1)
+            correct += (preds == labels).sum().item()
+            total += labels.size(0)
+    st.success(f"Acurácia no teste: {100*correct/total:.2f}%")
 
-    with st.spinner("🔍 Reconhecendo texto..."):
-        # Pré-processar imagem pelo processor (ajusta tamanho/normalização)
-        pixel_values = processor(images=img_proc, return_tensors="pt").pixel_values.to(device)
+    torch.save(model.state_dict(), "mnist_cnn_model.pth")
+    st.success("Treinamento concluído e modelo CNN salvo!")
 
-        # Geração de texto com beam search e parâmetros ajustáveis
-        with torch.no_grad():
-            generated_ids = model.generate(
-                pixel_values,
-                num_beams=5,
-                max_length=256,
-                early_stopping=True,
-                pad_token_id=processor.tokenizer.pad_token_id,
-                eos_token_id=processor.tokenizer.eos_token_id,
-            )
-        generated_text = processor.batch_decode(generated_ids, skip_special_tokens=True)[0]
+# --- Interface Streamlit ---
+model = load_model()
 
-    st.success("✅ Texto reconhecido:")
-    st.markdown(f"### 🧾 {generated_text}")
-    st.text_area("Edite o texto reconhecido se desejar:", generated_text, height=150)
-else:
-    st.info("📸 Insira uma imagem para começar.")
+st.subheader("📷 Tire uma foto de um número manuscrito")
+camera_image = st.camera_input("Abra a câmera e tire uma foto")
 
-st.markdown("---")
-st.caption("App desenvolvido como experimento — Disciplina Introdução a Ciência Cognitiva.")
+if st.button("Treinar modelo CNN do zero"):
+    train_model(model)
+
+if camera_image is not None:
+    image = Image.open(camera_image)
+    st.image(image, caption="Imagem capturada", use_column_width=True)
+
+    pred, probs = predict_number(model, image)
+    st.success(f"Número previsto: {pred}")
+    st.bar_chart(probs.flatten())
+    st.write("Probabilidades para cada classe (0-9):")
